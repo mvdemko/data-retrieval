@@ -24,6 +24,7 @@ dependencies = [
 
 [project.scripts]
 retrieve-socal-adult-tournament-data = "data_retrieval.usta.tournaments.scripts.get_usta_socal_adult_tournament_data:main"
+retrieve-usta-team-roster = "data_retrieval.usta.leagues.scripts.team_roster:main"
 
 [tool.isort]
 profile = "black"
@@ -37,3 +38,8 @@ poetry-plugin-export = ">=1.8"
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "pytest (>=8)"
+]
