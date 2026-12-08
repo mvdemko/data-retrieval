@@ -30,7 +30,11 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 
-from data_retrieval.usta.leagues.models.roster import RosterPlayer, TeamRoster
+from data_retrieval.usta.leagues.models.roster import (
+    FlightRosters,
+    RosterPlayer,
+    TeamRoster,
+)
 
 TENNISLINK_URL = "https://tennislink.usta.com/"
 # Outside every repository, so the login cookies can't be committed
@@ -49,9 +53,9 @@ LOGOUT_LINK = "//a[contains(@onclick, 'logOut') or contains(@onclick, 'signOut')
 LOGIN_PAGE_HOST = "account.usta.com"
 TENNISLINK_HOST = "tennislink.usta.com"
 WINDOW_SIZE = "1400,1000"
-PLAYER_TABLE = (
-    f"//div[@id='{ROSTER_PANEL_ID}']"
-    "//table[.//td[normalize-space()='Usta#'] or .//th[normalize-space()='Usta#']]"
+# Team names in the Team Summary's standings: every team in the flight
+STANDINGS_TEAM_LINKS = (
+    "//a[contains(@id, 'rptTeamStandings') and contains(@id, 'LinkButton12')]"
 )
 
 DATE_PATTERN = re.compile(r"\d{1,2}/\d{1,2}/\d{4}")
@@ -141,6 +145,41 @@ def _window_open(driver: webdriver.Chrome) -> bool:
         return False
 
 
+def _open_team_page(driver: webdriver.Chrome, team_url: str, timeout: int) -> None:
+    """Load a team page, raising LoginRequired if TennisLink wants a login."""
+    driver.get(team_url)
+    # Either the team page loads, or TennisLink redirects to the sign-in page
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: on_login_page(d) or d.find_elements(By.ID, TEAM_HEADER_ID)
+        )
+    except TimeoutException:
+        raise ValueError(f"No team page found at {team_url}") from None
+    if on_login_page(driver) or not is_logged_in(driver):
+        raise LoginRequired("TennisLink isn't logged in")
+
+
+def _click(driver: webdriver.Chrome, element) -> None:
+    """Click with JavaScript: TennisLink's ads can cover links near the bottom."""
+    driver.execute_script("arguments[0].click();", element)
+
+
+def _read_roster(driver: webdriver.Chrome, timeout: int) -> TeamRoster:
+    """Click the open team page's Player Roster tab and parse the roster."""
+    _click(
+        driver,
+        WebDriverWait(driver, timeout).until(
+            EC.presence_of_element_located((By.ID, ROSTER_TAB_ID))
+        ),
+    )
+    # The report header and the player table arrive together; a team with no
+    # players yet has the header but no player table
+    WebDriverWait(driver, timeout).until(
+        EC.presence_of_element_located((By.ID, ROSTER_REPORT_HEADER_ID))
+    )
+    return parse_team_roster(driver.page_source)
+
+
 def fetch_team_roster(
     team_url: str,
     profile_dir: Path = DEFAULT_PROFILE_DIR,
@@ -153,25 +192,58 @@ def fetch_team_roster(
     """
     driver = get_webdriver(profile_dir, headless)
     try:
-        driver.get(team_url)
-        # Either the team page loads, or TennisLink redirects to the sign-in page
-        try:
-            WebDriverWait(driver, timeout).until(
-                lambda d: on_login_page(d) or d.find_elements(By.ID, TEAM_HEADER_ID)
-            )
-        except TimeoutException:
-            raise ValueError(f"No team page found at {team_url}") from None
-        if on_login_page(driver) or not is_logged_in(driver):
-            raise LoginRequired("TennisLink isn't logged in")
+        _open_team_page(driver, team_url, timeout)
+        return _read_roster(driver, timeout)
+    finally:
+        driver.quit()
 
-        roster_tab = WebDriverWait(driver, timeout).until(
-            EC.element_to_be_clickable((By.ID, ROSTER_TAB_ID))
-        )
-        roster_tab.click()
-        WebDriverWait(driver, timeout).until(
-            EC.presence_of_element_located((By.XPATH, PLAYER_TABLE))
-        )
-        return parse_team_roster(driver.page_source)
+
+def fetch_flight_rosters(
+    team_url: str,
+    profile_dir: Path = DEFAULT_PROFILE_DIR,
+    headless: bool = True,
+    timeout: int = 30,
+) -> FlightRosters:
+    """Read the roster of every team in a team's flight, including its own.
+
+    Starts from the team's page, whose standings list the flight's teams, and
+    opens each one in turn. Other teams' rosters only have player names; their
+    team numbers are hidden. Teams whose roster can't be read are listed in
+    `unread` by their name in the standings.
+    """
+    driver = get_webdriver(profile_dir, headless)
+    try:
+        _open_team_page(driver, team_url, timeout)
+        links = [
+            (link.get_attribute("id"), link.text.strip())
+            for link in driver.find_elements(By.XPATH, STANDINGS_TEAM_LINKS)
+        ]
+        rosters, unread = [], []
+        for index, (link_id, standings_name) in enumerate(links):
+            try:
+                if index:
+                    # Only the URL's fragment would change, which doesn't reload
+                    # the page, so leave it first
+                    driver.get("about:blank")
+                    _open_team_page(driver, team_url, timeout)
+                link = WebDriverWait(driver, timeout).until(
+                    EC.presence_of_element_located((By.ID, link_id))
+                )
+                header = driver.find_element(By.ID, TEAM_HEADER_ID)
+                _click(driver, link)
+                # The postback replaces the team header with the clicked team's
+                WebDriverWait(driver, timeout).until(EC.staleness_of(header))
+                rosters.append(_read_roster(driver, timeout))
+            except LoginRequired:
+                raise
+            except (WebDriverException, ValueError) as e:
+                logging.warning(
+                    "Couldn't read the roster for %s: %s",
+                    standings_name,
+                    type(e).__name__,
+                )
+                unread.append(standings_name)
+        return FlightRosters(rosters=rosters, unread=unread)
     finally:
         driver.quit()
 
@@ -186,6 +258,17 @@ def parse_team_roster(html: str) -> TeamRoster:
     tables = panel.find_all("table")
     team = _header_and_values(_find_table(tables, "Team Name"))
     league = _header_and_values(_find_table(tables, "USTA Section"))
+    captain = _header_and_values(_find_table(tables, "Captain Name"))
+    facility = _header_and_values(_find_table(tables, "Facility Name"))
+    players_table, full_details = None, False
+    for first_header, details in (("Usta#", True), ("Player", False)):
+        try:
+            players_table, full_details = _find_table(tables, first_header), details
+            break
+        except ValueError:
+            pass
+    # Other teams' numbers show as "*****"
+    team_number = team.get("Team Number", "").strip("*")
     season_start, season_end = _league_dates(soup)
 
     report_header = panel.find(id=ROSTER_REPORT_HEADER_ID)
@@ -196,16 +279,20 @@ def parse_team_roster(html: str) -> TeamRoster:
 
     return TeamRoster(
         team_name=team.get("Team Name", ""),
-        team_number=team.get("Team Number", ""),
+        team_number=team_number,
         section=league.get("USTA Section", ""),
         district=league.get("USTA District", ""),
         league=league.get("Local League / League Type", ""),
         flight=league.get("Flight Name", ""),
         team_ntrp_gender=league.get("Team NTRP/Gender", ""),
+        captain_name=captain.get("Captain Name", ""),
+        facility_name=facility.get("Facility Name", ""),
+        facility_address=facility.get("Facility Address", ""),
+        full_details=full_details,
         season_start=_parse_date(team.get("Season Start", "")) or season_start,
         season_end=season_end,
         as_of=as_of,
-        players=_players(_find_table(tables, "Usta#")),
+        players=_players(players_table) if players_table else [],
     )
 
 
@@ -267,7 +354,11 @@ def _players(table) -> list[RosterPlayer]:
         def column(name: str) -> str:
             return _text(cells[columns[name]]) if name in columns else ""
 
-        rating, rating_type, rating_date = _rating(cells[columns["NTRP/Rating Date"]])
+        rating = rating_type = rating_date = None
+        if "NTRP/Rating Date" in columns:
+            rating, rating_type, rating_date = _rating(
+                cells[columns["NTRP/Rating Date"]]
+            )
         players.append(
             RosterPlayer(
                 name=column("Player"),
@@ -279,6 +370,11 @@ def _players(table) -> list[RosterPlayer]:
                 local_matches_played=_parse_int(column("Local Matches Played")),
                 championship_matches_played=_parse_int(column("Champ Matches Played")),
                 total_matches_played=_parse_int(column("Total Matches Played")),
+                local_wins_by_default=_parse_int(column("Local Wins by Default")),
+                championship_wins_by_default=_parse_int(
+                    column("Champ Wins by Default")
+                ),
+                total_wins_by_default=_parse_int(column("Total Wins by Default")),
             )
         )
     return players

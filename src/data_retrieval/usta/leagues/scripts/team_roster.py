@@ -2,9 +2,11 @@
 
     retrieve-usta-team-roster login [--url URL]
     retrieve-usta-team-roster roster TEAM_URL [--show-browser]
+    retrieve-usta-team-roster flight TEAM_URL [--show-browser]
 
-`login` opens a visible Chrome window and waits for you to log in. `roster` exits
-with status 2 when TennisLink needs logging in again.
+`login` opens a visible Chrome window and waits for you to log in. `roster` prints
+one team's roster; `flight` prints the roster of every team in its flight. Both
+exit with status 2 when TennisLink needs logging in again.
 """
 
 import argparse
@@ -39,6 +41,14 @@ def main(argv: list[str] | None = None) -> int:
         "--show-browser", action="store_true", help="Run Chrome in a visible window"
     )
 
+    flight = commands.add_parser(
+        "flight", help="Print every roster in a team's flight as JSON"
+    )
+    flight.add_argument("team_url", help="The team's Stats & Standings link")
+    flight.add_argument(
+        "--show-browser", action="store_true", help="Run Chrome in a visible window"
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s - %(message)s")
 
@@ -47,14 +57,17 @@ def main(argv: list[str] | None = None) -> int:
         print("Logged in." if logged_in else "Not logged in.")
         return 0 if logged_in else 1
 
+    fetch = (
+        client.fetch_team_roster
+        if args.command == "roster"
+        else client.fetch_flight_rosters
+    )
     try:
-        team = client.fetch_team_roster(
-            args.team_url, args.profile_dir, headless=not args.show_browser
-        )
+        result = fetch(args.team_url, args.profile_dir, headless=not args.show_browser)
     except client.LoginRequired as e:
         print(f"{e}. Run `retrieve-usta-team-roster login` first.", file=sys.stderr)
         return EXIT_LOGIN_REQUIRED
-    print(team.model_dump_json(indent=2))
+    print(result.model_dump_json(indent=2))
     return 0
 
 
